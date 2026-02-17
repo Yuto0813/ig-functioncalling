@@ -79,6 +79,7 @@ uv run python main.py "直近30日の投稿パフォーマンスを分析して�
 uv run python main.py \
   --default-ig-user-id 1784XXXXXXXX \
   --model gpt-5.2 \
+  --stream \
   --max-tool-rounds 10 \
   --verbose \
   "リールと画像投稿の差分を比較して"
@@ -97,7 +98,17 @@ uv run python main.py --dump-json "先月の総括を作って"
 - `--default-ig-user-id`: 既定のIG User ID
 - `--max-tool-rounds`: Function Callingの反復上限
 - `--verbose`: ツール呼び出しログ表示
+- `--stream` / `--no-stream`: テキストのストリーミング表示切替（既定ON）
 - `--dump-json`: 最終レスポンスJSON表示
+
+## ブラウザUI（Python）
+
+```bash
+uv run streamlit run app.py
+```
+
+開いた画面でクエリ入力後に実行できます。  
+`Stream output` をONにすると、回答が逐次表示されます。
 
 ## トラブルシューティング
 - `biography フィールドが存在しない`:

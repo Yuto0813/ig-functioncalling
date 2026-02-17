@@ -799,25 +799,11 @@ def run_agent_query(
         if not function_calls:
             break
 
-        tool_outputs = []
-        for call in function_calls:
-            args = _safe_json_loads(getattr(call, "arguments", "{}"))
-            tool_name = getattr(call, "name", "")
-            if verbose:
-                print(f"[tool-call] {tool_name} args={json.dumps(args, ensure_ascii=False)}", file=sys.stderr)
-            result = _execute_tool(tool_registry, tool_name, args)
-            if verbose:
-                print(
-                    f"[tool-result] {tool_name} ok={result.get('ok')} ",
-                    file=sys.stderr,
-                )
-            tool_outputs.append(
-                {
-                    "type": "function_call_output",
-                    "call_id": getattr(call, "call_id"),
-                    "output": json.dumps(result, ensure_ascii=False),
-                }
-            )
+        tool_outputs = _run_tool_calls(
+            function_calls=function_calls,
+            tool_registry=tool_registry,
+            on_status=(lambda text: print(text, file=sys.stderr)) if verbose else None,
+        )
 
         response = openai_client.responses.create(
             model=model,
@@ -829,6 +815,126 @@ def run_agent_query(
         )
 
     return _extract_output_text(response), response
+
+
+def run_agent_query_stream(
+    openai_client: OpenAI,
+    tool_registry: dict[str, Callable[..., Any]],
+    query: str,
+    *,
+    model: str,
+    max_tool_rounds: int,
+    on_text_delta: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> tuple[str, Any]:
+    response = _stream_response_round(
+        openai_client=openai_client,
+        model=model,
+        input_payload=query,
+        previous_response_id=None,
+        on_text_delta=on_text_delta,
+        on_status=on_status,
+    )
+
+    for _ in range(max_tool_rounds):
+        function_calls = [item for item in response.output if getattr(item, "type", None) == "function_call"]
+        if not function_calls:
+            break
+
+        tool_outputs = _run_tool_calls(
+            function_calls=function_calls,
+            tool_registry=tool_registry,
+            on_status=on_status,
+        )
+
+        response = _stream_response_round(
+            openai_client=openai_client,
+            model=model,
+            input_payload=tool_outputs,
+            previous_response_id=response.id,
+            on_text_delta=on_text_delta,
+            on_status=on_status,
+        )
+
+    return _extract_output_text(response), response
+
+
+def _run_tool_calls(
+    function_calls: list[Any],
+    tool_registry: dict[str, Callable[..., Any]],
+    on_status: Callable[[str], None] | None,
+) -> list[dict[str, str]]:
+    tool_outputs: list[dict[str, str]] = []
+
+    for call in function_calls:
+        args = _safe_json_loads(getattr(call, "arguments", "{}"))
+        tool_name = getattr(call, "name", "")
+        if on_status:
+            on_status(f"[tool-call] {tool_name} args={json.dumps(args, ensure_ascii=False)}")
+
+        result = _execute_tool(tool_registry, tool_name, args)
+        if on_status:
+            on_status(f"[tool-result] {tool_name} ok={result.get('ok')}")
+
+        tool_outputs.append(
+            {
+                "type": "function_call_output",
+                "call_id": getattr(call, "call_id"),
+                "output": json.dumps(result, ensure_ascii=False),
+            }
+        )
+
+    return tool_outputs
+
+
+def _stream_response_round(
+    *,
+    openai_client: OpenAI,
+    model: str,
+    input_payload: Any,
+    previous_response_id: str | None,
+    on_text_delta: Callable[[str], None] | None,
+    on_status: Callable[[str], None] | None,
+) -> Any:
+    completed_response = None
+    create_params: dict[str, Any] = {
+        "model": model,
+        "instructions": DEVELOPER_INSTRUCTIONS,
+        "input": input_payload,
+        "tools": TOOL_SCHEMAS,
+        "parallel_tool_calls": False,
+        "stream": True,
+    }
+    if previous_response_id:
+        create_params["previous_response_id"] = previous_response_id
+
+    with openai_client.responses.create(**create_params) as stream:
+        for event in stream:
+            event_type = getattr(event, "type", "")
+            if event_type == "response.output_text.delta":
+                delta = getattr(event, "delta", "")
+                if delta and on_text_delta:
+                    on_text_delta(delta)
+                continue
+
+            if event_type == "error":
+                message = getattr(event, "message", "Streaming error")
+                raise RuntimeError(str(message))
+
+            if event_type in {"response.failed", "response.incomplete"}:
+                failed_response = getattr(event, "response", None)
+                err = getattr(failed_response, "error", None)
+                if on_status:
+                    on_status(f"[stream-{event_type}] {err}")
+                continue
+
+            if event_type == "response.completed":
+                completed_response = getattr(event, "response", None)
+
+    if completed_response is None:
+        raise RuntimeError("ストリーム完了イベント(response.completed)を受信できませんでした。")
+
+    return completed_response
 
 
 def build_tool_registry(toolbox: InstagramTools) -> dict[str, Callable[..., Any]]:
@@ -883,6 +989,12 @@ def parse_args() -> argparse.Namespace:
         "--verbose",
         action="store_true",
         help="ツール呼び出しログを標準エラー出力に表示",
+    )
+    parser.add_argument(
+        "--stream",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="モデルテキストをストリーミング表示する（既定: ON、--no-stream でOFF）",
     )
     parser.add_argument(
         "--dump-json",
@@ -957,20 +1069,51 @@ def main() -> int:
 
     final_query = compose_query_context(query, args)
 
+    streamed_chunks: list[str] = []
+
     try:
-        answer_text, raw_response = run_agent_query(
-            openai_client=openai_client,
-            tool_registry=tool_registry,
-            query=final_query,
-            model=args.model,
-            max_tool_rounds=max(1, args.max_tool_rounds),
-            verbose=args.verbose,
-        )
+        if args.stream:
+            def on_text_delta(delta: str) -> None:
+                streamed_chunks.append(delta)
+                print(delta, end="", flush=True)
+
+            def on_status(text: str) -> None:
+                if args.verbose:
+                    print(text, file=sys.stderr)
+
+            answer_text, raw_response = run_agent_query_stream(
+                openai_client=openai_client,
+                tool_registry=tool_registry,
+                query=final_query,
+                model=args.model,
+                max_tool_rounds=max(1, args.max_tool_rounds),
+                on_text_delta=on_text_delta,
+                on_status=on_status,
+            )
+        else:
+            answer_text, raw_response = run_agent_query(
+                openai_client=openai_client,
+                tool_registry=tool_registry,
+                query=final_query,
+                model=args.model,
+                max_tool_rounds=max(1, args.max_tool_rounds),
+                verbose=args.verbose,
+            )
     except Exception as exc:  # noqa: BLE001
         print(f"実行エラー: {exc}", file=sys.stderr)
         return 1
 
-    print(answer_text)
+    if args.stream:
+        streamed = "".join(streamed_chunks)
+        if answer_text.startswith(streamed):
+            tail = answer_text[len(streamed):]
+            if tail:
+                print(tail, end="", flush=True)
+        elif not streamed:
+            print(answer_text, end="", flush=True)
+        print()
+    else:
+        print(answer_text)
 
     if args.dump_json:
         dumped = raw_response.model_dump()
