@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -28,6 +29,7 @@ Rules:
 4. Explain findings using numbers, trends, top-performing content, weak areas, and concrete next actions.
 5. If any API metric is unavailable, mention it as a limitation and continue.
 6. Respond in Japanese.
+7. If the user asks for hashtag design or hashtag analysis, call analyze_hashtags and base the response on its data.
 """.strip()
 
 
@@ -365,6 +367,179 @@ class InstagramTools:
             "days": days,
             "count": len(filtered),
             "media": filtered,
+        }
+
+    def analyze_hashtags(
+        self,
+        ig_user_id: str | None = None,
+        days: int = 60,
+        limit: int = 60,
+        min_tag_length: int = 2,
+        min_count: int = 2,
+        max_examples_per_tag: int = 3,
+    ) -> dict[str, Any]:
+        target_ig_user_id = self._require_ig_user_id(ig_user_id)
+        days = _clamp(days, 1, 365)
+        limit = _clamp(limit, 5, 100)
+        min_tag_length = _clamp(min_tag_length, 1, 50)
+        min_count = _clamp(min_count, 1, 20)
+        max_examples_per_tag = _clamp(max_examples_per_tag, 0, 5)
+
+        media_bundle = self.list_recent_media(
+            ig_user_id=target_ig_user_id,
+            days=days,
+            limit=limit,
+            include_insights=True,
+        )
+        media = media_bundle.get("media", [])
+        tag_stats: dict[str, dict[str, Any]] = {}
+        posts_with_hashtags = 0
+
+        for post in media:
+            caption = post.get("caption") or ""
+            tags = _extract_hashtags(caption, min_length=min_tag_length)
+            if not tags:
+                continue
+            posts_with_hashtags += 1
+
+            metrics = _post_metrics(post)
+            for tag in tags:
+                key = _canonical_hashtag(tag)
+                entry = tag_stats.get(key)
+                if not entry:
+                    entry = {
+                        "tag": f"#{tag}",
+                        "count": 0,
+                        "total_engagement_score": 0,
+                        "total_likes": 0,
+                        "total_comments": 0,
+                        "total_saved": 0,
+                        "total_shares": 0,
+                        "total_reach": 0,
+                        "reach_points": 0,
+                        "total_impressions": 0,
+                        "impressions_points": 0,
+                        "examples": [],
+                    }
+                    tag_stats[key] = entry
+
+                entry["count"] += 1
+                entry["total_engagement_score"] += metrics["engagement_score"]
+                entry["total_likes"] += metrics["likes"]
+                entry["total_comments"] += metrics["comments"]
+                entry["total_saved"] += metrics["saved"]
+                entry["total_shares"] += metrics["shares"]
+                if metrics["reach"] is not None:
+                    entry["total_reach"] += metrics["reach"]
+                    entry["reach_points"] += 1
+                if metrics["impressions"] is not None:
+                    entry["total_impressions"] += metrics["impressions"]
+                    entry["impressions_points"] += 1
+
+                if max_examples_per_tag > 0:
+                    entry["examples"].append(
+                        {
+                            "media_id": post.get("id"),
+                            "permalink": post.get("permalink"),
+                            "timestamp": post.get("timestamp"),
+                            "engagement_score": metrics["engagement_score"],
+                            "reach": metrics["reach"],
+                        }
+                    )
+
+        tag_entries: list[dict[str, Any]] = []
+        for entry in tag_stats.values():
+            count = entry["count"]
+            avg_reach = (
+                round(entry["total_reach"] / entry["reach_points"], 2)
+                if entry["reach_points"] > 0
+                else None
+            )
+            avg_impressions = (
+                round(entry["total_impressions"] / entry["impressions_points"], 2)
+                if entry["impressions_points"] > 0
+                else None
+            )
+            item = {
+                "tag": entry["tag"],
+                "count": count,
+                "avg_engagement_score": round(entry["total_engagement_score"] / count, 2)
+                if count
+                else None,
+                "avg_likes": round(entry["total_likes"] / count, 2) if count else None,
+                "avg_comments": round(entry["total_comments"] / count, 2) if count else None,
+                "avg_saved": round(entry["total_saved"] / count, 2) if count else None,
+                "avg_shares": round(entry["total_shares"] / count, 2) if count else None,
+                "avg_reach": avg_reach,
+                "avg_impressions": avg_impressions,
+            }
+
+            if max_examples_per_tag > 0:
+                examples = entry.get("examples", [])
+                examples.sort(key=lambda x: x.get("engagement_score", 0), reverse=True)
+                item["examples"] = examples[:max_examples_per_tag]
+
+            tag_entries.append(item)
+
+        tag_entries.sort(key=lambda x: (-x.get("count", 0), x.get("tag", "")))
+        top_by_usage = tag_entries[:20]
+
+        top_by_engagement = sorted(
+            tag_entries,
+            key=lambda x: (
+                -(x.get("avg_engagement_score") or 0),
+                -x.get("count", 0),
+                x.get("tag", ""),
+            ),
+        )[:20]
+
+        perf_values = [
+            t.get("avg_engagement_score")
+            for t in tag_entries
+            if t.get("count", 0) >= min_count and t.get("avg_engagement_score") is not None
+        ]
+        median_perf = _median(perf_values) if perf_values else None
+
+        core_tags = _unique_ordered([t["tag"] for t in top_by_usage[:8]])
+        performance_tags = _unique_ordered(
+            [t["tag"] for t in top_by_engagement if t.get("count", 0) >= min_count][:8]
+        )
+        explore_tags = _unique_ordered(
+            [t["tag"] for t in top_by_engagement if t.get("count", 0) < min_count][:6]
+        )
+        low_perf_tags: list[str] = []
+        if median_perf is not None:
+            low_perf_candidates = [
+                t
+                for t in tag_entries
+                if t.get("count", 0) >= min_count
+                and t.get("avg_engagement_score") is not None
+                and t.get("avg_engagement_score") < median_perf
+            ]
+            low_perf_candidates.sort(
+                key=lambda x: (x.get("avg_engagement_score") or 0, -x.get("count", 0))
+            )
+            low_perf_tags = _unique_ordered([t["tag"] for t in low_perf_candidates[:6]])
+
+        return {
+            "ig_user_id": target_ig_user_id,
+            "window_days": days,
+            "posts_analyzed": len(media),
+            "posts_with_hashtags": posts_with_hashtags,
+            "unique_hashtags": len(tag_entries),
+            "top_hashtags_by_usage": top_by_usage,
+            "top_hashtags_by_engagement": top_by_engagement,
+            "hashtag_recommendations": {
+                "core_tags": core_tags,
+                "performance_tags": performance_tags,
+                "explore_tags": explore_tags,
+                "review_or_pause_tags": low_perf_tags,
+                "notes": [
+                    "直近投稿のキャプションとインサイトに基づく分析です。",
+                    "外部トレンドや競合データは含まれていません。",
+                ],
+            },
+            "data_freshness_utc": datetime.now(timezone.utc).isoformat(),
         }
 
     def get_media_insights(
@@ -744,6 +919,25 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "analyze_hashtags",
+        "description": "直近投稿のキャプションからハッシュタグを抽出し、使用頻度と投稿パフォーマンスをまとめる。",
+        "strict": False,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ig_user_id": {"type": "string"},
+                "days": {"type": "integer", "minimum": 1, "maximum": 365},
+                "limit": {"type": "integer", "minimum": 5, "maximum": 100},
+                "min_tag_length": {"type": "integer", "minimum": 1, "maximum": 50},
+                "min_count": {"type": "integer", "minimum": 1, "maximum": 20},
+                "max_examples_per_tag": {"type": "integer", "minimum": 0, "maximum": 5},
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
         "name": "get_media_insights",
         "description": "単一投稿のインサイト(リーチ、保存、シェア等)を取得する。",
         "strict": False,
@@ -945,6 +1139,7 @@ def build_tool_registry(toolbox: InstagramTools) -> dict[str, Callable[..., Any]
         "get_account_overview": toolbox.get_account_overview,
         "get_account_insights": toolbox.get_account_insights,
         "list_recent_media": toolbox.list_recent_media,
+        "analyze_hashtags": toolbox.analyze_hashtags,
         "get_media_insights": toolbox.get_media_insights,
         "run_comprehensive_analysis": toolbox.run_comprehensive_analysis,
     }
@@ -1215,6 +1410,106 @@ def _unique_non_empty(values: list[str]) -> list[str]:
         seen.add(value)
         output.append(value)
     return output
+
+
+_HASHTAG_PATTERN = re.compile(r"[#＃]([^\s#＃]+)")
+
+
+def _canonical_hashtag(tag: str) -> str:
+    return tag.casefold()
+
+
+def _extract_hashtags(caption: str, *, min_length: int) -> list[str]:
+    if not caption:
+        return []
+    tags: list[str] = []
+    normalized = caption.replace("＃", "#")
+    for match in _HASHTAG_PATTERN.finditer(normalized):
+        raw = match.group(1)
+        cleaned = _normalize_hashtag_text(raw, min_length=min_length)
+        if cleaned:
+            tags.append(cleaned)
+    return tags
+
+
+def _normalize_hashtag_text(raw: str, *, min_length: int) -> str | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+
+    cleaned_chars: list[str] = []
+    for ch in text:
+        if ch == "_" or ch.isalnum():
+            cleaned_chars.append(ch)
+        else:
+            break
+
+    if not cleaned_chars:
+        return None
+
+    cleaned = "".join(cleaned_chars)
+    if len(cleaned) < min_length:
+        return None
+    return cleaned
+
+
+def _insight_value(
+    insights: dict[str, Any],
+    metric_errors: dict[str, Any],
+    key: str,
+) -> int | None:
+    if metric_errors and key in metric_errors:
+        return None
+    value = insights.get(key)
+    if value is None:
+        return None
+    return _to_int(value)
+
+
+def _post_metrics(post: dict[str, Any]) -> dict[str, Any]:
+    likes = _to_int(post.get("like_count"))
+    comments = _to_int(post.get("comments_count"))
+    insights = post.get("insights") or {}
+    metric_errors = post.get("insight_metric_errors") or {}
+    saved = _to_int(insights.get("saved"))
+    shares = _to_int(insights.get("shares"))
+    interactions = _to_int(insights.get("total_interactions"))
+    engagement_score = max(interactions, likes + comments + saved + shares)
+    reach = _insight_value(insights, metric_errors, "reach")
+    impressions = _insight_value(insights, metric_errors, "impressions")
+
+    return {
+        "likes": likes,
+        "comments": comments,
+        "saved": saved,
+        "shares": shares,
+        "engagement_score": engagement_score,
+        "reach": reach,
+        "impressions": impressions,
+    }
+
+
+def _unique_ordered(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    output: list[str] = []
+    for value in values:
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        output.append(value)
+    return output
+
+
+def _median(values: list[float | int]) -> float | None:
+    if not values:
+        return None
+    sorted_values = sorted(float(v) for v in values)
+    mid = len(sorted_values) // 2
+    if len(sorted_values) % 2 == 1:
+        return sorted_values[mid]
+    return (sorted_values[mid - 1] + sorted_values[mid]) / 2
 
 
 if __name__ == "__main__":
