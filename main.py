@@ -1,12 +1,15 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import chain
+from pathlib import Path
 from typing import Any, Callable
 
 import requests
@@ -30,6 +33,7 @@ Rules:
 5. If any API metric is unavailable, mention it as a limitation and continue.
 6. Respond in Japanese.
 7. If the user asks for hashtag design or hashtag analysis, call analyze_hashtags and base the response on its data.
+8. If the user asks for trend hashtags or provides trend_csv_path, call analyze_hashtag_trends and base the response on its data.
 """.strip()
 
 
@@ -139,7 +143,7 @@ class InstagramTools:
                     "count": 1,
                     "linked_instagram_accounts": 1 if page_entry["has_ig_link"] else 0,
                     "warning": f"`me/accounts` failed: {exc}",
-                    "hint": "ユーザートークンでない場合、`me/accounts` は失敗することがあります。default_page_id でフォールバックしました。",
+                    "hint": "me/accounts failed; used default_page_id fallback.",
                 }
 
             return {
@@ -147,7 +151,7 @@ class InstagramTools:
                 "count": 0,
                 "linked_instagram_accounts": 0,
                 "error": str(exc),
-                "hint": "Facebook User Access Token での `me/accounts` 実行か、--default-page-id 指定を確認してください。",
+                "hint": "me/accounts needs a user access token; set --default-page-id if needed.",
             }
 
         pages = []
@@ -172,7 +176,7 @@ class InstagramTools:
     def get_page_instagram_account(self, page_id: str | None = None) -> dict[str, Any]:
         target_page_id = page_id or self.context.default_page_id
         if not target_page_id:
-            raise ValueError("page_id が未指定です。--default-page-id を設定するか引数で渡してください。")
+            raise ValueError("page_id is required; set --default-page-id or pass page_id.")
 
         if target_page_id in self._ig_from_page_cache:
             return self._ig_from_page_cache[target_page_id]
@@ -220,7 +224,7 @@ class InstagramTools:
                 "selected": selected,
                 "candidates": candidates[:10],
                 "candidate_count": len(candidates),
-                "hint": "対象ページに Instagram ビジネスアカウントが連携されているか確認してください。"
+                "hint": "No linked Instagram account found for that page."
                 if not candidates
                 else None,
             }
@@ -246,7 +250,7 @@ class InstagramTools:
             "selected": selected,
             "candidates": candidates[:10],
             "candidate_count": len(candidates),
-            "hint": "候補が複数ある場合は page_id か ig_user_id を明示してください。"
+            "hint": "Multiple Instagram accounts found; specify page_id or ig_user_id."
             if len(candidates) > 1
             else None,
         }
@@ -272,7 +276,7 @@ class InstagramTools:
 
         if last_error:
             raise last_error
-        raise GraphAPIError("アカウント概要の取得に失敗しました。")
+        raise GraphAPIError("Failed to fetch account overview fields.")
 
     def get_account_insights(
         self,
@@ -527,6 +531,8 @@ class InstagramTools:
             "posts_analyzed": len(media),
             "posts_with_hashtags": posts_with_hashtags,
             "unique_hashtags": len(tag_entries),
+            "all_hashtags": [t["tag"] for t in tag_entries],
+            "hashtag_stats": tag_entries,
             "top_hashtags_by_usage": top_by_usage,
             "top_hashtags_by_engagement": top_by_engagement,
             "hashtag_recommendations": {
@@ -535,10 +541,110 @@ class InstagramTools:
                 "explore_tags": explore_tags,
                 "review_or_pause_tags": low_perf_tags,
                 "notes": [
-                    "直近投稿のキャプションとインサイトに基づく分析です。",
-                    "外部トレンドや競合データは含まれていません。",
+                    "Based on recent caption hashtags and post insights.",
+                    "External trends and competitor data are not included.",
                 ],
             },
+            "data_freshness_utc": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def analyze_hashtag_trends(
+        self,
+        trend_csv_path: str,
+        *,
+        tag_column: str | None = None,
+        score_column: str | None = None,
+        ig_user_id: str | None = None,
+        days: int = 60,
+        limit: int = 60,
+        min_tag_length: int = 2,
+        min_count: int = 2,
+        max_trend_tags: int = 50,
+        final_tag_limit: int = 30,
+    ) -> dict[str, Any]:
+        if not trend_csv_path:
+            raise ValueError("trend_csv_path is required")
+
+        internal = self.analyze_hashtags(
+            ig_user_id=ig_user_id,
+            days=days,
+            limit=limit,
+            min_tag_length=min_tag_length,
+            min_count=min_count,
+            max_examples_per_tag=3,
+        )
+        trend_payload = _load_trend_hashtags_csv(
+            trend_csv_path,
+            tag_column=tag_column,
+            score_column=score_column,
+            max_items=_clamp(max_trend_tags, 1, 300),
+            min_tag_length=min_tag_length,
+        )
+        trend_tags = trend_payload.get("tags", [])
+
+        internal_stats = internal.get("hashtag_stats", [])
+        internal_map = {
+            _canonical_hashtag((item.get("tag") or "").lstrip("#")): item for item in internal_stats
+        }
+
+        trend_overlap: list[dict[str, Any]] = []
+        trend_only: list[str] = []
+        for tag in trend_tags:
+            key = _canonical_hashtag(tag.lstrip("#"))
+            matched = internal_map.get(key)
+            if matched:
+                trend_overlap.append(
+                    {
+                        "tag": tag,
+                        "count": matched.get("count"),
+                        "avg_engagement_score": matched.get("avg_engagement_score"),
+                        "avg_reach": matched.get("avg_reach"),
+                        "avg_impressions": matched.get("avg_impressions"),
+                    }
+                )
+            else:
+                trend_only.append(tag)
+
+        recommendations = internal.get("hashtag_recommendations", {})
+        core_tags = recommendations.get("core_tags", [])
+        performance_tags = recommendations.get("performance_tags", [])
+        explore_tags = recommendations.get("explore_tags", [])
+
+        trend_overlap_tags = [item.get("tag") for item in trend_overlap if item.get("tag")]
+        trend_boost_tags = trend_only[:10]
+
+        final_tags = _unique_ordered(
+            core_tags
+            + performance_tags
+            + trend_overlap_tags
+            + trend_boost_tags
+            + explore_tags
+        )[: _clamp(final_tag_limit, 5, 30)]
+
+        return {
+            "ig_user_id": internal.get("ig_user_id"),
+            "window_days": internal.get("window_days"),
+            "internal_hashtag_summary": {
+                "posts_analyzed": internal.get("posts_analyzed"),
+                "posts_with_hashtags": internal.get("posts_with_hashtags"),
+                "unique_hashtags": internal.get("unique_hashtags"),
+                "core_tags": core_tags,
+                "performance_tags": performance_tags,
+                "explore_tags": explore_tags,
+            },
+            "trend_source": trend_payload.get("source"),
+            "trend_tags": trend_tags,
+            "trend_overlap": trend_overlap,
+            "trend_only": trend_only,
+            "combined_recommendations": {
+                "final_tags": final_tags,
+                "trend_boost_tags": trend_boost_tags,
+                "notes": [
+                    "Trend CSV is manually collected input.",
+                    "These are not Instagram official API trends.",
+                ],
+            },
+            "warnings": trend_payload.get("warnings", []),
             "data_freshness_utc": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -660,7 +766,7 @@ class InstagramTools:
                 return resolved
 
         raise ValueError(
-            "ig_user_id が未指定/未解決です。--default-page-id を設定してページ連携から解決するか、Instagram Business の IG User ID(通常 1784... 形式)を指定してください。"
+            "ig_user_id is required. Set --default-ig-user-id or --default-page-id."
         )
 
     def _normalize_ig_user_id(
@@ -812,7 +918,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "list_managed_pages",
-        "description": "現在のアクセストークンで管理可能なFacebookページと紐づくInstagramビジネスアカウントを取得する。",
+        "description": "List managed Facebook Pages and linked Instagram accounts.",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -821,7 +927,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 100,
-                    "description": "取得上限件数",
+                    "description": "Maximum number of pages to return.",
                 }
             },
             "required": [],
@@ -831,17 +937,14 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "resolve_instagram_account",
-        "description": "アカウント識別子(ページ名/ユーザー名/ID)から対象Instagramアカウントを特定する。",
+        "description": "Resolve the Instagram Business account from identifiers or page mapping.",
         "strict": False,
         "parameters": {
             "type": "object",
             "properties": {
-                "identifier": {
-                    "type": "string",
-                    "description": "ページ名またはInstagramユーザー名の部分一致キーワード",
-                },
-                "page_id": {"type": "string", "description": "FacebookページID"},
-                "ig_user_id": {"type": "string", "description": "InstagramビジネスアカウントID"},
+                "identifier": {"type": "string", "description": "Page name or IG username."},
+                "page_id": {"type": "string", "description": "Facebook Page ID"},
+                "ig_user_id": {"type": "string", "description": "Instagram Business User ID"},
             },
             "required": [],
             "additionalProperties": False,
@@ -850,12 +953,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "get_page_instagram_account",
-        "description": "Facebook Page ID から連携済み Instagram ビジネスアカウントを取得する。",
+        "description": "Get linked Instagram account by Facebook Page ID.",
         "strict": False,
         "parameters": {
             "type": "object",
             "properties": {
-                "page_id": {"type": "string", "description": "FacebookページID"}
+                "page_id": {"type": "string", "description": "Facebook Page ID"}
             },
             "required": [],
             "additionalProperties": False,
@@ -864,12 +967,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "get_account_overview",
-        "description": "Instagramビジネスアカウントの基本プロフィール情報を取得する。",
+        "description": "Fetch Instagram account profile overview.",
         "strict": False,
         "parameters": {
             "type": "object",
             "properties": {
-                "ig_user_id": {"type": "string", "description": "InstagramビジネスアカウントID"}
+                "ig_user_id": {"type": "string", "description": "Instagram Business User ID"}
             },
             "required": [],
             "additionalProperties": False,
@@ -878,7 +981,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "get_account_insights",
-        "description": "アカウントレベルのインサイト(到達、表示、プロフィール閲覧等)を取得する。",
+        "description": "Fetch Instagram account insights for the given period.",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -888,12 +991,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "period": {
                     "type": "string",
                     "enum": ["day", "week", "days_28", "lifetime"],
-                    "description": "Insight集計期間",
+                    "description": "Insight period.",
                 },
                 "metrics": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "取得したいメトリクス名配列",
+                    "description": "Metrics to query.",
                 },
             },
             "required": [],
@@ -903,7 +1006,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "list_recent_media",
-        "description": "指定期間の投稿一覧を取得し、必要に応じて投稿インサイトも収集する。",
+        "description": "List recent media for an Instagram account.",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -920,7 +1023,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "analyze_hashtags",
-        "description": "直近投稿のキャプションからハッシュタグを抽出し、使用頻度と投稿パフォーマンスをまとめる。",
+        "description": "Analyze hashtags in recent captions and summarize performance.",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -938,8 +1041,31 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "type": "function",
+        "name": "analyze_hashtag_trends",
+        "description": "Combine trend CSV hashtags with internal performance to recommend sets.",
+        "strict": False,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "trend_csv_path": {"type": "string"},
+                "tag_column": {"type": "string"},
+                "score_column": {"type": "string"},
+                "ig_user_id": {"type": "string"},
+                "days": {"type": "integer", "minimum": 1, "maximum": 365},
+                "limit": {"type": "integer", "minimum": 5, "maximum": 100},
+                "min_tag_length": {"type": "integer", "minimum": 1, "maximum": 50},
+                "min_count": {"type": "integer", "minimum": 1, "maximum": 20},
+                "max_trend_tags": {"type": "integer", "minimum": 1, "maximum": 300},
+                "final_tag_limit": {"type": "integer", "minimum": 5, "maximum": 30},
+            },
+            "required": ["trend_csv_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
         "name": "get_media_insights",
-        "description": "単一投稿のインサイト(リーチ、保存、シェア等)を取得する。",
+        "description": "Fetch insights for a single media item.",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -954,7 +1080,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "name": "run_comprehensive_analysis",
-        "description": "アカウント概要、アカウントインサイト、投稿パフォーマンス要約をまとめて取得する包括分析関数。",
+        "description": "Run a full account analysis (profile, insights, media summary).",
         "strict": False,
         "parameters": {
             "type": "object",
@@ -1126,7 +1252,7 @@ def _stream_response_round(
                 completed_response = getattr(event, "response", None)
 
     if completed_response is None:
-        raise RuntimeError("ストリーム完了イベント(response.completed)を受信できませんでした。")
+        raise RuntimeError("Streaming ended without response.completed event.")
 
     return completed_response
 
@@ -1140,6 +1266,7 @@ def build_tool_registry(toolbox: InstagramTools) -> dict[str, Callable[..., Any]
         "get_account_insights": toolbox.get_account_insights,
         "list_recent_media": toolbox.list_recent_media,
         "analyze_hashtags": toolbox.analyze_hashtags,
+        "analyze_hashtag_trends": toolbox.analyze_hashtag_trends,
         "get_media_insights": toolbox.get_media_insights,
         "run_comprehensive_analysis": toolbox.run_comprehensive_analysis,
     }
@@ -1152,7 +1279,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "query",
         nargs="*",
-        help="自然言語クエリ。未指定の場合は標準入力または対話入力を使用します。",
+        help="Natural-language query for the analyzer.",
     )
     parser.add_argument(
         "--model",
@@ -1167,34 +1294,49 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--default-page-id",
         default=os.getenv("IG_PAGE_ID"),
-        help="デフォルトで利用する Facebook Page ID",
+        help="Default Facebook Page ID.",
     )
     parser.add_argument(
         "--default-ig-user-id",
         default=os.getenv("IG_USER_ID"),
-        help="デフォルトで利用する Instagram Business User ID",
+        help="Default Instagram Business User ID.",
+    )
+    parser.add_argument(
+        "--trend-csv",
+        default=os.getenv("IG_TREND_CSV"),
+        help="手動で取得したトレンドハッシュタグCSVのパス"
+    )
+    parser.add_argument(
+        "--trend-tag-column",
+        default=os.getenv("IG_TREND_TAG_COLUMN"),
+        help="CSVのハッシュタグ列名(任意)"
+    )
+    parser.add_argument(
+        "--trend-score-column",
+        default=os.getenv("IG_TREND_SCORE_COLUMN"),
+        help="CSVのスコア列名(任意)"
     )
     parser.add_argument(
         "--max-tool-rounds",
         type=int,
         default=8,
-        help="Function calling の最大反復回数",
+        help="Maximum tool-calling rounds.",
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="ツール呼び出しログを標準エラー出力に表示",
+        help="Show verbose tool logs.",
     )
     parser.add_argument(
         "--stream",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="モデルテキストをストリーミング表示する（既定: ON、--no-stream でOFF）",
+        help="Enable or disable streaming output.",
     )
     parser.add_argument(
         "--dump-json",
         action="store_true",
-        help="最終レスポンスJSONも表示",
+        help="Dump raw response JSON.",
     )
     return parser.parse_args()
 
@@ -1208,7 +1350,7 @@ def resolve_query(args: argparse.Namespace) -> str:
         if piped:
             return piped
 
-    return input("分析したい内容を入力してください: ").strip()
+    return input("Enter your query: ").strip()
 
 
 def compose_query_context(query: str, args: argparse.Namespace) -> str:
@@ -1219,6 +1361,12 @@ def compose_query_context(query: str, args: argparse.Namespace) -> str:
         runtime_context.append(f"default_page_id={args.default_page_id}")
     if args.default_ig_user_id:
         runtime_context.append(f"default_ig_user_id={args.default_ig_user_id}")
+    if args.trend_csv:
+        runtime_context.append(f"trend_csv_path={args.trend_csv}")
+    if args.trend_tag_column:
+        runtime_context.append(f"trend_tag_column={args.trend_tag_column}")
+    if args.trend_score_column:
+        runtime_context.append(f"trend_score_column={args.trend_score_column}")
 
     if runtime_context:
         context_lines.append("\n[runtime_context]")
@@ -1233,17 +1381,17 @@ def main() -> int:
 
     query = resolve_query(args)
     if not query:
-        print("クエリが空です。自然言語で分析内容を指定してください。", file=sys.stderr)
+        print("Query is required. Provide a prompt to run analysis.", file=sys.stderr)
         return 1
 
     openai_api_key = os.getenv("OPENAI_API_KEY")
     meta_access_token = os.getenv("META_ACCESS_TOKEN")
 
     if not openai_api_key:
-        print("OPENAI_API_KEY が未設定です。", file=sys.stderr)
+        print("OPENAI_API_KEY is not set.", file=sys.stderr)
         return 1
     if not meta_access_token:
-        print("META_ACCESS_TOKEN が未設定です。", file=sys.stderr)
+        print("META_ACCESS_TOKEN is not set.", file=sys.stderr)
         return 1
 
     openai_client = OpenAI(api_key=openai_api_key)
@@ -1295,7 +1443,7 @@ def main() -> int:
                 verbose=args.verbose,
             )
     except Exception as exc:  # noqa: BLE001
-        print(f"実行エラー: {exc}", file=sys.stderr)
+        print(f"Runtime error: {exc}", file=sys.stderr)
         return 1
 
     if args.stream:
@@ -1351,7 +1499,7 @@ def _extract_output_text(response: Any) -> str:
     if chunks:
         return "\n".join(chunks)
 
-    return "モデルからテキスト応答を取得できませんでした。--dump-json で詳細を確認してください。"
+    return "No output text was returned. Use --dump-json to inspect the raw response."
 
 
 def _safe_json_loads(raw: str) -> dict[str, Any]:
@@ -1395,8 +1543,129 @@ def _to_int(value: Any) -> int:
         return 0
 
 
+def _to_float(value: Any) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _clamp(value: int, minimum: int, maximum: int) -> int:
     return max(minimum, min(value, maximum))
+
+
+def _load_trend_hashtags_csv(
+    path: str,
+    *,
+    tag_column: str | None,
+    score_column: str | None,
+    max_items: int,
+    min_tag_length: int,
+) -> dict[str, Any]:
+    warnings: list[str] = []
+    if not path:
+        raise ValueError("trend_csv_path is required")
+
+    csv_path = Path(path)
+    if not csv_path.is_absolute():
+        csv_path = Path.cwd() / csv_path
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV not found: {csv_path}")
+
+    tags: list[str] = []
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+        sample = handle.read(2048)
+        handle.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+
+        reader = csv.reader(handle, dialect)
+        first_row = next(reader, None)
+        if not first_row:
+            return {
+                "source": str(csv_path),
+                "tags": [],
+                "rows": [],
+                "warnings": ["CSV is empty"],
+            }
+
+        header = [cell.strip() for cell in first_row]
+        header_lower = [cell.lower() for cell in header]
+
+        tag_index = None
+        score_index = None
+        has_header = False
+
+        if tag_column and tag_column.lower() in header_lower:
+            tag_index = header_lower.index(tag_column.lower())
+            has_header = True
+        elif tag_column:
+            warnings.append(f"tag_column not found: {tag_column}")
+        else:
+            for candidate in ("hashtag", "tag", "tags", "name"):
+                if candidate in header_lower:
+                    tag_index = header_lower.index(candidate)
+                    has_header = True
+                    break
+
+        if score_column and score_column.lower() in header_lower:
+            score_index = header_lower.index(score_column.lower())
+            has_header = True
+        elif score_column:
+            warnings.append(f"score_column not found: {score_column}")
+        else:
+            for candidate in ("score", "rank", "weight"):
+                if candidate in header_lower:
+                    score_index = header_lower.index(candidate)
+                    if tag_index is None:
+                        tag_index = 0
+                        has_header = False
+                    break
+
+        if tag_index is None:
+            tag_index = 0
+            data_iter = chain([first_row], reader)
+        else:
+            data_iter = reader if has_header else chain([first_row], reader)
+
+        for row in data_iter:
+            if tag_index >= len(row):
+                continue
+            raw_tag = row[tag_index]
+            if raw_tag is None:
+                continue
+            cleaned = _normalize_hashtag_text(str(raw_tag).lstrip("#＃"), min_length=min_tag_length)
+            if not cleaned:
+                continue
+            key = _canonical_hashtag(cleaned)
+            if key in seen:
+                continue
+            seen.add(key)
+
+            tag = f"#{cleaned}"
+            score = None
+            if score_index is not None and score_index < len(row):
+                score = _to_float(row[score_index])
+
+            tags.append(tag)
+            rows.append({"tag": tag, "score": score})
+            if len(tags) >= max_items:
+                break
+
+    if not tags:
+        warnings.append("No valid hashtags found in CSV")
+
+    return {
+        "source": str(csv_path),
+        "tags": tags,
+        "rows": rows,
+        "warnings": warnings,
+    }
 
 
 def _unique_non_empty(values: list[str]) -> list[str]:

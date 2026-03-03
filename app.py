@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 import streamlit as st
@@ -39,6 +40,16 @@ with st.sidebar:
     stream_mode = st.toggle("Stream output", value=True)
     verbose = st.toggle("Verbose tool log", value=True)
     show_raw = st.toggle("Show raw response JSON", value=False)
+    st.subheader("Trend CSV")
+    trend_file = st.file_uploader("Trend hashtags CSV", type=["csv"])
+    trend_tag_column = st.text_input(
+        "Trend tag column (optional)",
+        value=os.getenv("IG_TREND_TAG_COLUMN", ""),
+    )
+    trend_score_column = st.text_input(
+        "Trend score column (optional)",
+        value=os.getenv("IG_TREND_SCORE_COLUMN", ""),
+    )
 
 query = st.text_area(
     "分析クエリ",
@@ -49,13 +60,26 @@ query = st.text_area(
 run_clicked = st.button("分析実行", type="primary", use_container_width=True)
 
 
-def _compose_query_context(query_text: str, page_id: str, ig_user_id: str) -> str:
+def _compose_query_context(
+    query_text: str,
+    page_id: str,
+    ig_user_id: str,
+    trend_csv_path: str,
+    trend_tag_column: str,
+    trend_score_column: str,
+) -> str:
     lines = [query_text.strip()]
     runtime_context = []
     if page_id.strip():
         runtime_context.append(f"default_page_id={page_id.strip()}")
     if ig_user_id.strip():
         runtime_context.append(f"default_ig_user_id={ig_user_id.strip()}")
+    if trend_csv_path.strip():
+        runtime_context.append(f"trend_csv_path={trend_csv_path.strip()}")
+    if trend_tag_column.strip():
+        runtime_context.append(f"trend_tag_column={trend_tag_column.strip()}")
+    if trend_score_column.strip():
+        runtime_context.append(f"trend_score_column={trend_score_column.strip()}")
 
     if runtime_context:
         lines.append("\n[runtime_context]")
@@ -96,7 +120,22 @@ if run_clicked:
 
     try:
         openai_client, tool_registry = _build_clients(api_version, default_page_id, default_ig_user_id)
-        final_query = _compose_query_context(query, default_page_id, default_ig_user_id)
+        trend_csv_path = ""
+        if trend_file is not None:
+            tmp_dir = Path(".tmp")
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_path = tmp_dir / "trend_hashtags.csv"
+            tmp_path.write_bytes(trend_file.getvalue())
+            trend_csv_path = str(tmp_path)
+
+        final_query = _compose_query_context(
+            query,
+            default_page_id,
+            default_ig_user_id,
+            trend_csv_path,
+            trend_tag_column,
+            trend_score_column,
+        )
 
         answer_placeholder = st.empty()
         log_placeholder = st.empty()
