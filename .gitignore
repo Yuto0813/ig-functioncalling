@@ -9,3 +9,6 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+# csv
+trend_hashtags.csv
