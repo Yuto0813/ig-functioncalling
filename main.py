@@ -780,7 +780,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 def run_agent_query(
     openai_client: OpenAI,
     tool_registry: dict[str, Callable[..., Any]],
-    query: str,
+    input_payload: Any,
     *,
     model: str,
     max_tool_rounds: int,
@@ -789,7 +789,7 @@ def run_agent_query(
     response = openai_client.responses.create(
         model=model,
         instructions=DEVELOPER_INSTRUCTIONS,
-        input=query,
+        input=input_payload,
         tools=TOOL_SCHEMAS,
         parallel_tool_calls=False,
     )
@@ -820,7 +820,7 @@ def run_agent_query(
 def run_agent_query_stream(
     openai_client: OpenAI,
     tool_registry: dict[str, Callable[..., Any]],
-    query: str,
+    input_payload: Any,
     *,
     model: str,
     max_tool_rounds: int,
@@ -830,7 +830,7 @@ def run_agent_query_stream(
     response = _stream_response_round(
         openai_client=openai_client,
         model=model,
-        input_payload=query,
+        input_payload=input_payload,
         previous_response_id=None,
         on_text_delta=on_text_delta,
         on_status=on_status,
@@ -1084,7 +1084,7 @@ def main() -> int:
             answer_text, raw_response = run_agent_query_stream(
                 openai_client=openai_client,
                 tool_registry=tool_registry,
-                query=final_query,
+                input_payload=final_query,
                 model=args.model,
                 max_tool_rounds=max(1, args.max_tool_rounds),
                 on_text_delta=on_text_delta,
@@ -1094,7 +1094,7 @@ def main() -> int:
             answer_text, raw_response = run_agent_query(
                 openai_client=openai_client,
                 tool_registry=tool_registry,
-                query=final_query,
+                input_payload=final_query,
                 model=args.model,
                 max_tool_rounds=max(1, args.max_tool_rounds),
                 verbose=args.verbose,

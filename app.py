@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 from typing import Any
 
@@ -45,12 +46,21 @@ query = st.text_area(
     height=140,
     placeholder="例: 直近30日の投稿パフォーマンスを分析して、改善案を3つ提示して",
 )
+uploaded_image = st.file_uploader(
+    "写真をアップロード",
+    type=["png", "jpg", "jpeg", "webp"],
+    accept_multiple_files=False,
+)
+if uploaded_image is not None:
+    st.image(uploaded_image, caption="入力画像プレビュー", use_container_width=True)
 
 run_clicked = st.button("分析実行", type="primary", use_container_width=True)
 
 
 def _compose_query_context(query_text: str, page_id: str, ig_user_id: str) -> str:
-    lines = [query_text.strip()]
+    lines: list[str] = []
+    if query_text.strip():
+        lines.append(query_text.strip())
     runtime_context = []
     if page_id.strip():
         runtime_context.append(f"default_page_id={page_id.strip()}")
@@ -62,6 +72,39 @@ def _compose_query_context(query_text: str, page_id: str, ig_user_id: str) -> st
         lines.extend(runtime_context)
 
     return "\n".join(lines).strip()
+
+
+def _build_input_payload(
+    query_text: str,
+    page_id: str,
+    ig_user_id: str,
+    image_file: Any | None,
+) -> Any:
+    base_text = query_text.strip()
+    if not base_text and image_file is not None:
+        base_text = "この写真を基にInstagramの投稿文を考えてください。"
+
+    composed = _compose_query_context(base_text, page_id, ig_user_id)
+    if image_file is None:
+        return composed
+
+    image_bytes = image_file.getvalue()
+    if not image_bytes:
+        return composed
+
+    mime_type = getattr(image_file, "type", None) or "image/png"
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    data_url = f"data:{mime_type};base64,{encoded}"
+
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": composed},
+                {"type": "input_image", "image_url": data_url},
+            ],
+        }
+    ]
 
 
 def _build_clients(api_version_value: str, page_id: str, ig_user_id: str) -> tuple[OpenAI, dict[str, Any]]:
@@ -90,13 +133,13 @@ def _build_clients(api_version_value: str, page_id: str, ig_user_id: str) -> tup
 
 
 if run_clicked:
-    if not query.strip():
-        st.error("分析クエリを入力してください。")
+    if not query.strip() and uploaded_image is None:
+        st.error("分析クエリまたは写真を入力してください。")
         st.stop()
 
     try:
         openai_client, tool_registry = _build_clients(api_version, default_page_id, default_ig_user_id)
-        final_query = _compose_query_context(query, default_page_id, default_ig_user_id)
+        input_payload = _build_input_payload(query, default_page_id, default_ig_user_id, uploaded_image)
 
         answer_placeholder = st.empty()
         log_placeholder = st.empty()
@@ -118,7 +161,7 @@ if run_clicked:
                 answer_text, raw_response = run_agent_query_stream(
                     openai_client=openai_client,
                     tool_registry=tool_registry,
-                    query=final_query,
+                    input_payload=input_payload,
                     model=model.strip() or DEFAULT_MODEL,
                     max_tool_rounds=max_tool_rounds,
                     on_text_delta=on_text_delta,
@@ -130,7 +173,7 @@ if run_clicked:
                 answer_text, raw_response = run_agent_query(
                     openai_client=openai_client,
                     tool_registry=tool_registry,
-                    query=final_query,
+                    input_payload=input_payload,
                     model=model.strip() or DEFAULT_MODEL,
                     max_tool_rounds=max_tool_rounds,
                     verbose=False,
